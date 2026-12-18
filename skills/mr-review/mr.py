@@ -4,7 +4,7 @@
 Команды:
   review  <host> <project> <mr> [path...]  — сводка и дифф за один вызов
   summary <host> <project> <mr>            — кэширует MR и печатает ветки/файлы
-  diff    <host> <project> <mr> [path...]  — печатает дифф с номерами новых строк
+  diff    <host> <project> <mr> [path...]  — печатает дифф с номерами новых строк (--context N — с соседними строками)
   get     <host> <project> <mr> <path...>  — скачивает изменённые файлы (параллельно)
   file    <host> <project> <mr> <path...>  — скачивает любой файл из ветки MR
   local   <host> <project>                 — находит локальный клон проекта/модуля
@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 CACHE_DIR = "/tmp/kilo"
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK_RANGE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 PATH_RANGE_RE = re.compile(r"^(.*):(\d*):(\d*)$")
 
 
@@ -191,6 +192,45 @@ def print_full_file(path, content, diff):
         print(f"-      | {removed}")
 
 
+def changed_windows(diff, total_lines, context):
+    ranges = []
+    for line in diff.splitlines():
+        match = HUNK_RANGE_RE.match(line)
+        if not match:
+            continue
+        start = int(match.group(1))
+        count = int(match.group(2)) if match.group(2) is not None else 1
+        end = start + max(count, 1) - 1
+        ranges.append((max(1, start - context), min(total_lines, end + context)))
+    ranges.sort()
+    merged = []
+    for start, end in ranges:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def print_window_file(path, content, diff, context):
+    added, removed_before = diff_markers(diff)
+    print("=" * 80)
+    print(f"FILE: {path}")
+    print("=" * 80)
+    lines = content.splitlines()
+    for idx, (start, end) in enumerate(changed_windows(diff, len(lines), context)):
+        if idx > 0:
+            print("...")
+        for number in range(start, end + 1):
+            for removed in removed_before.get(number, []):
+                print(f"-      | {removed}")
+            text = lines[number - 1]
+            if number in added:
+                print(f"+ {number:4d} | {text}")
+            else:
+                print(f"  {number:4d} | {text}")
+
+
 def normalize_git_url(url):
     url = (url or "").strip()
     if not url:
@@ -258,9 +298,34 @@ def cmd_summary(args):
     print_summary(args, data)
 
 
+def fetch_versions(args, data, changes):
+    source_branch = data.get("source_branch", "master")
+    paths = [c.get("new_path", "") for c in changes if c.get("new_path")]
+    results = fetch_paths(args.host, args.project, args.mr, source_branch, paths, force=args.refresh)
+    out_map = {path: out_path for path, out_path, _ in results if out_path}
+    contents = {}
+    for path, out_path in out_map.items():
+        try:
+            with open(out_path, encoding="utf-8") as fh:
+                contents[path] = fh.read()
+        except Exception:
+            pass
+    return contents
+
+
 def cmd_diff(args):
     data = load_mr(args.host, args.project, args.mr, args.refresh)
-    for change in select_changes(data, args.paths):
+    changes = select_changes(data, args.paths)
+    if getattr(args, "context", 0) > 0:
+        contents = fetch_versions(args, data, changes)
+        for change in changes:
+            path = change.get("new_path", "")
+            if path in contents:
+                print_window_file(path, contents[path], change.get("diff", ""), args.context)
+            else:
+                print_annotated_diff(path, change.get("diff", ""))
+        return
+    for change in changes:
         print_annotated_diff(change.get("new_path", ""), change.get("diff", ""))
 
 
@@ -268,26 +333,18 @@ def cmd_review(args):
     data = load_mr(args.host, args.project, args.mr, args.refresh)
     print_summary(args, data)
     changes = select_changes(data, args.paths)
-    if not args.full:
+    if not args.full and not getattr(args, "context", 0):
         for change in changes:
             print_annotated_diff(change.get("new_path", ""), change.get("diff", ""))
         return
-    source_branch = data.get("source_branch", "master")
-    paths = [c.get("new_path", "") for c in changes if c.get("new_path")]
-    results = fetch_paths(args.host, args.project, args.mr, source_branch, paths, force=args.refresh)
-    out_map = {path: out_path for path, out_path, _ in results if out_path}
+    contents = fetch_versions(args, data, changes)
     for change in changes:
         path = change.get("new_path", "")
-        out_path = out_map.get(path)
-        content = None
-        if out_path:
-            try:
-                with open(out_path, encoding="utf-8") as fh:
-                    content = fh.read()
-            except Exception:
-                content = None
-        if content is not None:
+        content = contents.get(path)
+        if content is not None and args.full:
             print_full_file(path, content, change.get("diff", ""))
+        elif content is not None and args.context:
+            print_window_file(path, content, change.get("diff", ""), args.context)
         else:
             print_annotated_diff(path, change.get("diff", ""))
 
@@ -552,6 +609,8 @@ def main():
     add_mr_args(p_review)
     p_review.add_argument("--full", action="store_true",
                           help="показать изменённые файлы целиком с пометкой изменённых строк")
+    p_review.add_argument("--context", type=int, default=0, metavar="N",
+                          help="показать по N соседних строк вокруг изменений (вместо всего файла)")
     p_review.add_argument("paths", nargs="*")
     p_review.set_defaults(func=cmd_review)
 
@@ -561,6 +620,8 @@ def main():
 
     p_diff = sub.add_parser("diff")
     add_mr_args(p_diff)
+    p_diff.add_argument("--context", type=int, default=0, metavar="N",
+                        help="показать по N соседних строк вокруг изменений")
     p_diff.add_argument("paths", nargs="*")
     p_diff.set_defaults(func=cmd_diff)
 
