@@ -3,7 +3,7 @@
 
 Команды:
   issue <host> <project> <iid>  — заголовок, описание и комментарии задачи
-  mrs   <host> <project> <iid>  — связанные MR, открытые в master/main
+  mrs   <host> <project> <iid>  — MR из раздела «Разработка» задачи в master/main (включая принятые)
   check <host> <project> <iid>  — issue и mrs одним вызовом
   image <host> <project> <path> — скачать картинку из описания/комментария
 """
@@ -228,15 +228,18 @@ def render_mrs(host, project, issue, notes, related):
     for mr in related:
         proj = project_from_mr(mr) or project
         candidates.append((proj, mr))
+
     texts = [issue.get("description") or ""] + [n.get("body") or "" for n in notes]
-    for proj, number in find_mr_links(host, texts):
-        if not any(p == proj and int(m.get("iid", 0)) == number for p, m in candidates):
-            candidates.append((proj, number))
+    if not candidates:
+        for proj, number in find_mr_links(host, texts):
+            if not any(p == proj and int(m.get("iid", 0)) == number for p, m in candidates):
+                candidates.append((proj, number))
 
     mention_order = mr_mention_order(host, texts)
     seen = set()
     selected = []
     skipped = []
+    failed = []
     for proj, item in candidates:
         if isinstance(item, dict):
             mr = item
@@ -253,37 +256,46 @@ def render_mrs(host, project, issue, notes, related):
             try:
                 mr = fetch_mr(host, proj, number)
             except Exception:
-                skipped.append((proj, number, None, "нет доступа или MR не найден"))
+                failed.append((proj, number))
                 continue
         target = mr.get("target_branch") or ""
-        state = mr.get("state") or ""
-        if state != "opened":
-            skipped.append((proj, number, mr, f"состояние: {state}"))
-            continue
         if target not in TARGET_BRANCHES:
             skipped.append((proj, number, mr, f"целевая ветка: {target}"))
             continue
         selected.append((proj, mr, mention_order.get(key, -1)))
 
-    selected.sort(key=lambda item: (-item[2], item[0] != project))
+    selected.sort(key=lambda item: (
+        0 if (item[1].get("state") or "") == "opened" else 1,
+        -item[2],
+        item[0] != project,
+    ))
+    state_labels = {"opened": "открыт", "merged": "принят", "closed": "закрыт"}
     lines = []
     if not selected:
-        lines.append("Подходящих MR нет (нужны открытые MR в master/main).")
+        lines.append("Подходящих MR в master/main по задаче не найдено.")
     elif len(selected) > 1:
-        lines.append("Проверяй MR по порядку; следующий — только если предыдущий не покрывает задачу.")
+        lines.append("MR взяты из задачи (раздел «Разработка»). Проверяй по порядку; "
+                     "следующий — только если предыдущий не покрывает задачу.")
     for proj, mr, _ in selected:
         number = mr.get("iid")
-        lines.append(f"MR !{number} ({proj})")
+        state = mr.get("state") or ""
+        state_label = state_labels.get(state, state)
+        lines.append(f"MR !{number} ({proj}) — {state_label}")
         lines.append(f"  Заголовок: {mr.get('title', '')}")
         lines.append(f"  Ветки: {mr.get('source_branch', '?')} -> {mr.get('target_branch', '?')}")
         lines.append(f"  Ссылка: {mr.get('web_url', '')}")
     if skipped:
         lines.append("")
-        lines.append("Пропущены:")
+        lines.append("Пропущены (их проверять не надо):")
         for proj, number, mr, reason in skipped:
-            title = (mr or {}).get("title", "")
+            title = mr.get("title", "")
             suffix = f" — {title}" if title else ""
             lines.append(f"  !{number} ({proj}): {reason}{suffix}")
+    if failed:
+        lines.append("")
+        lines.append("Не удалось получить:")
+        for proj, number in failed:
+            lines.append(f"  !{number} ({proj}): нет доступа или MR не найден")
     return "\n".join(lines)
 
 
