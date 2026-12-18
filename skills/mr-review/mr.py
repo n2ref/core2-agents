@@ -10,7 +10,7 @@
   local   <host> <project>                 — находит локальный клон проекта/модуля
   lint    <host> <project> <mr> <path...>  — скачивает и проверяет синтаксис PHP/JS
 """
-import argparseы
+import argparse
 import base64
 import configparser
 import hashlib
