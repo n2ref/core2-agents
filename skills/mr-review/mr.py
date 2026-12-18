@@ -10,7 +10,7 @@
   local   <host> <project>                 — находит локальный клон проекта/модуля
   lint    <host> <project> <mr> <path...>  — скачивает и проверяет синтаксис PHP/JS
 """
-import argparse
+import argparseы
 import base64
 import configparser
 import hashlib
@@ -24,6 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 CACHE_DIR = "/tmp/kilo"
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+PATH_RANGE_RE = re.compile(r"^(.*):(\d*):(\d*)$")
 
 
 def die(msg):
@@ -51,6 +52,39 @@ def mr_json_path(host, project, mr):
     return os.path.join(CACHE_DIR, f"mr{mr}_{project_key(host, project)}.json")
 
 
+def mr_meta_path(host, project, mr):
+    return os.path.join(CACHE_DIR, f"mr{mr}_{project_key(host, project)}_meta.json")
+
+
+def build_meta(data):
+    return {
+        "title": data.get("title", ""),
+        "source_branch": data.get("source_branch", "master"),
+        "target_branch": data.get("target_branch", "master"),
+    }
+
+
+def save_meta(host, project, mr, data):
+    try:
+        with open(mr_meta_path(host, project, mr), "w", encoding="utf-8") as fh:
+            json.dump(build_meta(data), fh, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def load_meta(host, project, mr, refresh=False):
+    path = mr_meta_path(host, project, mr)
+    if not refresh and os.path.exists(path) and os.path.getsize(path) > 0:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)
+        except Exception:
+            pass
+    data = load_mr(host, project, mr, refresh)
+    save_meta(host, project, mr, data)
+    return build_meta(data)
+
+
 def load_mr(host, project, mr, refresh=False):
     os.makedirs(CACHE_DIR, exist_ok=True)
     path = mr_json_path(host, project, mr)
@@ -61,9 +95,12 @@ def load_mr(host, project, mr, refresh=False):
             fh.write(out)
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            data = json.load(fh)
     except Exception as exc:
         die(f"Не удалось разобрать {path}: {exc}")
+    if not os.path.exists(mr_meta_path(host, project, mr)):
+        save_meta(host, project, mr, data)
+    return data
 
 
 def changed_files(mr_data):
@@ -110,6 +147,48 @@ def print_annotated_diff(path, diff):
             text = line[1:] if line.startswith(" ") else line
             print(f"  {new_line:4d} | {text}")
             new_line += 1
+
+
+def diff_markers(diff):
+    added = set()
+    removed_before = {}
+    new_line = None
+    in_hunk = False
+    for line in diff.splitlines():
+        match = HUNK_RE.match(line)
+        if match:
+            new_line = int(match.group(1))
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("\\"):
+            continue
+        if line.startswith("+"):
+            added.add(new_line)
+            new_line += 1
+        elif line.startswith("-"):
+            removed_before.setdefault(new_line, []).append(line[1:])
+        else:
+            new_line += 1
+    return added, removed_before
+
+
+def print_full_file(path, content, diff):
+    added, removed_before = diff_markers(diff)
+    print("=" * 80)
+    print(f"FILE: {path}")
+    print("=" * 80)
+    lines = content.splitlines()
+    for number, text in enumerate(lines, 1):
+        for removed in removed_before.get(number, []):
+            print(f"-      | {removed}")
+        if number in added:
+            print(f"+ {number:4d} | {text}")
+        else:
+            print(f"  {number:4d} | {text}")
+    for removed in removed_before.get(len(lines) + 1, []):
+        print(f"-      | {removed}")
 
 
 def normalize_git_url(url):
@@ -188,8 +267,29 @@ def cmd_diff(args):
 def cmd_review(args):
     data = load_mr(args.host, args.project, args.mr, args.refresh)
     print_summary(args, data)
-    for change in select_changes(data, args.paths):
-        print_annotated_diff(change.get("new_path", ""), change.get("diff", ""))
+    changes = select_changes(data, args.paths)
+    if not args.full:
+        for change in changes:
+            print_annotated_diff(change.get("new_path", ""), change.get("diff", ""))
+        return
+    source_branch = data.get("source_branch", "master")
+    paths = [c.get("new_path", "") for c in changes if c.get("new_path")]
+    results = fetch_paths(args.host, args.project, args.mr, source_branch, paths, force=args.refresh)
+    out_map = {path: out_path for path, out_path, _ in results if out_path}
+    for change in changes:
+        path = change.get("new_path", "")
+        out_path = out_map.get(path)
+        content = None
+        if out_path:
+            try:
+                with open(out_path, encoding="utf-8") as fh:
+                    content = fh.read()
+            except Exception:
+                content = None
+        if content is not None:
+            print_full_file(path, content, change.get("diff", ""))
+        else:
+            print_annotated_diff(path, change.get("diff", ""))
 
 
 def cmd_local(args):
@@ -229,25 +329,37 @@ def download_file(host, project, ref, path, out_path, force=False):
     return out_path, None
 
 
-def fetch_one(host, project, mr, data, path, force=False):
+def fetch_one(host, project, mr, source_branch, path, force=False):
     out_path = output_file(host, project, mr, path)
-    out_path, error = download_file(host, project, data.get("source_branch", "master"), path, out_path, force)
+    out_path, error = download_file(host, project, source_branch, path, out_path, force)
     return path, out_path, error
 
 
-def fetch_many(args, paths):
-    data = load_mr(args.host, args.project, args.mr, args.refresh)
+def fetch_paths(host, project, mr, source_branch, paths, force=False):
     if not paths:
-        paths = [c.get("new_path") for c in changed_files(data)]
+        return []
     workers = min(8, max(1, len(paths)))
     results = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(fetch_one, args.host, args.project, args.mr, data, p, args.force)
+            pool.submit(fetch_one, host, project, mr, source_branch, p, force)
             for p in paths
         ]
         for future in futures:
             results.append(future.result())
+    return results
+
+
+def fetch_many(args, paths):
+    if not paths:
+        data = load_mr(args.host, args.project, args.mr, args.refresh)
+        paths = [c.get("new_path") for c in changed_files(data)]
+        source_branch = data.get("source_branch", "master")
+    else:
+        meta = load_meta(args.host, args.project, args.mr, args.refresh)
+        source_branch = meta.get("source_branch", "master")
+    results = fetch_paths(args.host, args.project, args.mr, source_branch, paths,
+                          getattr(args, "force", False))
     for path, out_path, error in results:
         if error:
             print(f"FAIL {path}: {error}", file=sys.stderr)
@@ -262,18 +374,39 @@ def fetch_any(args, path, ref):
     return path, out_path, error
 
 
+def resolve_ref(ref_arg, meta):
+    if ref_arg == "target":
+        return meta.get("target_branch", "master")
+    if ref_arg == "source":
+        return meta.get("source_branch", "master")
+    return ref_arg
+
+
+def parse_path_spec(spec):
+    match = PATH_RANGE_RE.match(spec)
+    if match and (match.group(2) or match.group(3)):
+        start = int(match.group(2)) if match.group(2) else 1
+        end = int(match.group(3)) if match.group(3) else None
+        validate_range(start, end)
+        return match.group(1), (start, end)
+    return spec, None
+
+
+def validate_range(start, end):
+    if start < 1 or (end is not None and end < start):
+        die("--lines: неверный диапазон")
+
+
 def cmd_file(args):
-    data = load_mr(args.host, args.project, args.mr, args.refresh)
-    if args.ref == "target":
-        ref = data.get("target_branch", "master")
-    elif args.ref == "source":
-        ref = data.get("source_branch", "master")
-    else:
-        ref = args.ref
-    workers = min(8, max(1, len(args.paths)))
+    meta = load_meta(args.host, args.project, args.mr, args.refresh)
+    ref = resolve_ref(args.ref, meta)
+    specs = [parse_path_spec(path) for path in args.paths]
+    paths = list(dict.fromkeys(path for path, _ in specs))
+    result_map = {}
     results = []
+    workers = min(8, max(1, len(paths)))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(fetch_any, args, p, ref) for p in args.paths]
+        futures = [pool.submit(fetch_any, args, p, ref) for p in paths]
         for future in futures:
             results.append(future.result())
     for path, out_path, error in results:
@@ -281,13 +414,59 @@ def cmd_file(args):
             print(f"FAIL {path}: {error}", file=sys.stderr)
         else:
             print(f"{path} -> {out_path}")
+            result_map[path] = out_path
     if any(error for _, _, error in results):
         sys.exit(1)
-    if args.lines:
-        start, end = parse_lines(args.lines)
-        for path, out_path, _ in results:
-            if out_path:
-                print_lines(path, out_path, start, end)
+    default_range = parse_lines(args.lines) if args.lines else None
+    for path, spec_range in specs:
+        out_path = result_map.get(path)
+        rng = spec_range or default_range
+        if out_path and rng:
+            print_lines(path, out_path, rng[0], rng[1])
+
+
+def search_one(host, project, query, ref):
+    enc_project = urllib.parse.quote(project, safe="")
+    params  = urllib.parse.urlencode(
+        {"scope": "blobs", "search": query, "ref": ref},
+        quote_via=urllib.parse.quote,
+    )
+    code, out, err = run([
+        "glab", "api", "--hostname", host,
+        f"projects/{enc_project}/search?{params}",
+    ])
+    if code != 0:
+        return query, None, (err or out).strip()
+    try:
+        return query, json.loads(out), None
+    except Exception as exc:
+        return query, None, f"не удалось разобрать ответ: {exc}"
+
+
+def cmd_search(args):
+    meta = load_meta(args.host, args.project, args.mr, args.refresh)
+    ref = resolve_ref(args.ref, meta)
+    workers = min(8, max(1, len(args.queries)))
+    failed = False
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(search_one, args.host, args.project, q, ref) for q in args.queries]
+        results = [future.result() for future in futures]
+    for query, items, error in results:
+        if error:
+            print(f"FAIL {query}: {error}", file=sys.stderr)
+            failed = True
+            continue
+        print(f"=== SEARCH: {query} ===")
+        if not isinstance(items, list) or not items:
+            print("(не найдено)")
+            continue
+        for item in items:
+            path = item.get("path", item.get("filename", ""))
+            line = item.get("startline", "")
+            data = (item.get("data") or "").rstrip()
+            print(f"{path}:{line}: {data}")
+    if failed:
+        sys.exit(1)
 
 
 def parse_lines(spec):
@@ -297,8 +476,7 @@ def parse_lines(spec):
         end = int(end_s) if end_s else None
     except ValueError:
         die("--lines ожидает A:B, например 100:200")
-    if start < 1 or (end is not None and end < start):
-        die("--lines: неверный диапазон")
+    validate_range(start, end)
     return start, end
 
 
@@ -312,14 +490,24 @@ def print_lines(path, out_path, start, end):
 
 
 def cmd_get(args):
-    results = fetch_many(args, args.paths)
+    specs = [parse_path_spec(path) for path in args.paths]
+    paths = list(dict.fromkeys(path for path, _ in specs))
+    results = fetch_many(args, paths)
     if any(error for _, _, error in results):
         sys.exit(1)
-    if args.lines:
-        start, end = parse_lines(args.lines)
-        for path, out_path, _ in results:
-            if out_path:
-                print_lines(path, out_path, start, end)
+    default_range = parse_lines(args.lines) if args.lines else None
+    if not specs:
+        if default_range:
+            for path, out_path, _ in results:
+                if out_path:
+                    print_lines(path, out_path, default_range[0], default_range[1])
+        return
+    result_map = {path: out_path for path, out_path, _ in results if out_path}
+    for path, spec_range in specs:
+        out_path = result_map.get(path)
+        rng = spec_range or default_range
+        if out_path and rng:
+            print_lines(path, out_path, rng[0], rng[1])
 
 
 def lint_one(path, out_path):
@@ -362,6 +550,8 @@ def main():
 
     p_review = sub.add_parser("review")
     add_mr_args(p_review)
+    p_review.add_argument("--full", action="store_true",
+                          help="показать изменённые файлы целиком с пометкой изменённых строк")
     p_review.add_argument("paths", nargs="*")
     p_review.set_defaults(func=cmd_review)
 
@@ -378,7 +568,7 @@ def main():
     add_mr_args(p_get)
     p_get.add_argument("--force", action="store_true")
     p_get.add_argument("--lines", help="напечатать диапазон строк A:B (например, 100:200)")
-    p_get.add_argument("paths", nargs="*", help="если не указаны — скачать все файлы MR")
+    p_get.add_argument("paths", nargs="*", help="пути файлов; можно с диапазоном путь:A:B; если не указаны — все файлы MR")
     p_get.set_defaults(func=cmd_get)
 
     p_file = sub.add_parser("file")
@@ -387,8 +577,15 @@ def main():
                         help="target (целевая ветка MR), source (ветка MR) или имя ветки; по умолчанию target")
     p_file.add_argument("--force", action="store_true")
     p_file.add_argument("--lines", help="напечатать диапазон строк A:B (например, 100:200)")
-    p_file.add_argument("paths", nargs="+", help="пути файлов в репозитории")
+    p_file.add_argument("paths", nargs="+", help="пути файлов; можно с диапазоном путь:A:B")
     p_file.set_defaults(func=cmd_file)
+
+    p_search = sub.add_parser("search")
+    add_mr_args(p_search)
+    p_search.add_argument("--ref", default="target",
+                          help="target (целевая ветка MR), source (ветка MR) или имя ветки; по умолчанию target")
+    p_search.add_argument("queries", nargs="+", help="строки для поиска в коде проекта")
+    p_search.set_defaults(func=cmd_search)
 
     p_local = sub.add_parser("local")
     p_local.add_argument("host")
