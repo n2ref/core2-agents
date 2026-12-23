@@ -1,6 +1,6 @@
 ---
 name: core2-forms
-description: "Build Core2 admin forms with editTable (формы Core2): addControl field types, groups, buttons, setTable/setData, save handlers, validation and success responses. Use when creating or editing module forms, field sets or save flow."
+description: "Формы Core2 (editTable): ОБЯЗАТЕЛЬНО загружать перед созданием или редактированием любой формы, полей addControl, групп, кнопок, setTable/setData, ModAjax-обработчиков сохранения и валидации, success-ответов. ALWAYS load when touching editTable, ModAjax, form fields, save handler or form flow."
 ---
 
 # Формы Core2 (`editTable`)
